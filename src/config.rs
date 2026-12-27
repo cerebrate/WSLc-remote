@@ -3,14 +3,16 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
+use crate::net::parse_setting;
 use crate::paths::{is_executable, which};
 use crate::ui::Result;
 
-/// The only address shares and bridges listen on; the runtime VM reaches this
-/// distro there through WSL localhost forwarding.
-pub const LOOPBACK: &str = "127.0.0.1";
+/// The address bridges listen on, and shares wherever the runtime VM reaches
+/// this distro there through WSL localhost forwarding (see `net`).
+pub const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 /// The patched UNFS3 server install.sh builds next to `wslc`. A stock unfsd is
 /// never picked up: it empties existing files that Linux 6.12+ NFS clients
@@ -31,6 +33,8 @@ pub struct Config {
     pub unfsd_from_env: bool,
     pub state_dir: PathBuf,
     base_port: Option<String>,
+    addr: Option<String>,
+    client: Option<String>,
 }
 
 fn var(name: &str) -> Option<OsString> {
@@ -79,13 +83,15 @@ impl Config {
                     .join(".local/state/wslc-remote")
             });
 
-        let base_port = var("WSLC_REMOTE_BASE_PORT").map(|v| v.to_string_lossy().into_owned());
+        let text = |name| var(name).map(|v| v.to_string_lossy().into_owned());
         Ok(Config {
             wslc,
             unfsd,
             unfsd_from_env,
             state_dir,
-            base_port,
+            base_port: text("WSLC_REMOTE_BASE_PORT"),
+            addr: text("WSLC_REMOTE_ADDR"),
+            client: text("WSLC_REMOTE_CLIENT"),
         })
     }
 
@@ -102,6 +108,18 @@ impl Config {
                 PORT_RANGE - 1
             ),
         }
+    }
+
+    /// The address NFS servers must listen on (WSLC_REMOTE_ADDR), or None to
+    /// detect one. Like `base_port`, checked only when it is needed.
+    pub fn addr(&self) -> Result<Option<Ipv4Addr>> {
+        parse_setting("WSLC_REMOTE_ADDR", self.addr.as_deref())
+    }
+
+    /// The client NFS exports admit when `addr` is set (WSLC_REMOTE_CLIENT),
+    /// or None to detect it.
+    pub fn client(&self) -> Result<Option<Ipv4Addr>> {
+        parse_setting("WSLC_REMOTE_CLIENT", self.client.as_deref())
     }
 
     pub fn base_port_display(&self) -> String {

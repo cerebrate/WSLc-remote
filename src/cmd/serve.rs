@@ -1,8 +1,11 @@
 //! Machine-facing verbs: serve a directory without mounting it, for tools that
 //! mount the NFS export themselves (e.g. a container engine driving its own
-//! wslc session). Exports are only reachable on LOOPBACK.
+//! wslc session). Exports are only reachable on the address reported: loopback
+//! where the runtime VM can use it (see `net`).
 
-use crate::config::{Config, LOOPBACK};
+use std::net::Ipv4Addr;
+
+use crate::config::Config;
 use crate::nfs::{mount_opts, vol_name_for};
 use crate::paths::logical_abs;
 use crate::share::Shares;
@@ -29,9 +32,16 @@ pub fn json_str(s: &str) -> String {
     out
 }
 
-fn share_json(dir: &str, port: u16, pid: i32, ro: bool, running: Option<bool>) -> String {
+fn share_json(
+    dir: &str,
+    addr: Ipv4Addr,
+    port: u16,
+    pid: i32,
+    ro: bool,
+    running: Option<bool>,
+) -> String {
     let mut s = format!(
-        "{{\"dir\":{d},\"address\":\"{LOOPBACK}\",\"port\":{port},\"export\":{d},\"readOnly\":{ro},\"pid\":{pid}",
+        "{{\"dir\":{d},\"address\":\"{addr}\",\"port\":{port},\"export\":{d},\"readOnly\":{ro},\"pid\":{pid}",
         d = json_str(dir)
     );
     if let Some(r) = running {
@@ -78,6 +88,7 @@ pub fn serve(cfg: &Config, wslc: &Wslc, args: &[String]) -> Result<i32> {
     let prev = shares.store.load(&s.key).unwrap_or_default();
     let share = Share {
         dir: s.dir.clone(),
+        net: s.net,
         port: Some(s.port),
         pid: Some(s.pid),
         ro: s.ro,
@@ -86,16 +97,20 @@ pub fn serve(cfg: &Config, wslc: &Wslc, args: &[String]) -> Result<i32> {
     };
     shares.store.save(&s.key, &share)?;
     if a.json {
-        println!("{}", share_json(&s.dir, s.port, s.pid, s.ro, None));
+        println!(
+            "{}",
+            share_json(&s.dir, s.net.bind, s.port, s.pid, s.ro, None)
+        );
     } else {
         println!(
-            "{d} is served{ro} at {LOOPBACK}:{p} (export {d}, NFSv3, pid {pid})",
+            "{d} is served{ro} at {addr}:{p} (export {d}, NFSv3, pid {pid})",
             d = s.dir,
             ro = if s.ro { " read-only" } else { "" },
+            addr = s.net.bind,
             p = s.port,
             pid = s.pid
         );
-        println!("mount options: {}", mount_opts(s.port));
+        println!("mount options: {}", mount_opts(s.net.bind, s.port));
     }
     Ok(0)
 }
@@ -148,6 +163,7 @@ pub fn served(cfg: &Config, wslc: &Wslc, args: &[String]) -> Result<i32> {
         if json {
             items.push(share_json(
                 &s.dir,
+                s.net.bind,
                 port,
                 s.pid.unwrap_or(0),
                 s.ro,
@@ -162,8 +178,9 @@ pub fn served(cfg: &Config, wslc: &Wslc, args: &[String]) -> Result<i32> {
                 ""
             };
             println!(
-                "{}\t{LOOPBACK}:{port}\t{}\t{}\t{owner}",
+                "{}\t{}:{port}\t{}\t{}\t{owner}",
                 s.dir,
+                s.net.bind,
                 if s.ro { "ro" } else { "rw" },
                 if running { "running" } else { "stopped" }
             );
@@ -183,7 +200,7 @@ mod tests {
     fn json() {
         assert_eq!(json_str("a\"b\\c\nd\u{1}"), r#""a\"b\\c\nd\u0001""#);
         assert_eq!(
-            share_json("/p", 12049, 7, true, Some(false)),
+            share_json("/p", Ipv4Addr::LOCALHOST, 12049, 7, true, Some(false)),
             r#"{"dir":"/p","address":"127.0.0.1","port":12049,"export":"/p","readOnly":true,"pid":7,"running":false}"#
         );
     }

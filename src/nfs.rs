@@ -2,10 +2,12 @@
 //! mounts it.
 
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::{Child, Command};
 
 use crate::config::{Config, LOOPBACK, PORT_RANGE};
+use crate::net::Net;
 use crate::state::Store;
 use crate::sys;
 use crate::ui::{Context, Result};
@@ -16,18 +18,18 @@ use crate::ui::{Context, Result};
 /// fails I/O after its retries, which let a parallel build truncate files in
 /// the distro; `hard` waits for the server (a stuck process can still be
 /// killed, and `umount -f` still aborts it).
-pub fn mount_opts(port: u16) -> String {
+pub fn mount_opts(addr: Ipv4Addr, port: u16) -> String {
     format!(
-        "vers=3,addr={LOOPBACK},port={port},mountport={port},mountvers=3,mountproto=tcp,proto=tcp,nolock,hard,timeo=600,retrans=3"
+        "vers=3,addr={addr},port={port},mountport={port},mountvers=3,mountproto=tcp,proto=tcp,nolock,hard,timeo=600,retrans=3"
     )
 }
 
 /// Shell code for the runtime VM that waits (up to ~10 s) until it can connect
-/// to LOOPBACK:port. WSL's localhost forwarding only picks up a newly
+/// to `addr`:`port`. WSL's localhost forwarding only picks up a newly
 /// listening port after a moment (~1 s).
-pub fn reach_snippet(port: u16) -> String {
+pub fn reach_snippet(addr: Ipv4Addr, port: u16) -> String {
     format!(
-        "i=0; until timeout 1 sh -c 'exec 3<>/dev/tcp/{LOOPBACK}/{port}' 2>/dev/null; do i=$((i+1)); [ $i -ge 40 ] && exit 1; sleep 0.25; done"
+        "i=0; until timeout 1 sh -c 'exec 3<>/dev/tcp/{addr}/{port}' 2>/dev/null; do i=$((i+1)); [ $i -ge 40 ] && exit 1; sleep 0.25; done"
     )
 }
 
@@ -75,15 +77,14 @@ pub fn vol_name_for(dir: &str, ro: bool) -> String {
     format!("wslcr_{}", &hex[..12])
 }
 
-fn exports_line(dir: &str, ro: bool) -> Result<String> {
+fn exports_line(dir: &str, client: Ipv4Addr, ro: bool) -> Result<String> {
     // unfsd reads a double-quoted path verbatim but has no escapes.
     if dir.contains(['"', '\n']) {
         crate::bail!(
             "cannot share {dir:?}: unfsd can't export a path containing '\"' or a newline"
         );
     }
-    // Pinned to the loopback client, the only address the runtime VM reaches us
-    // on. `rw` keeps no_root_squash so dockerd's volume-init chown/chmod
+    // Pinned to the one client the runtime VM reaches us from. `rw` keeps no_root_squash so dockerd's volume-init chown/chmod
     // succeeds (applied as the invoking user, see -s); `insecure` permits the
     // VM's unprivileged source port.
     let opts = if ro {
@@ -91,10 +92,10 @@ fn exports_line(dir: &str, ro: bool) -> Result<String> {
     } else {
         "rw,no_root_squash,insecure"
     };
-    Ok(format!("\"{dir}\" {LOOPBACK}({opts})\n"))
+    Ok(format!("\"{dir}\" {client}({opts})\n"))
 }
 
-/// Start unfsd serving `dir` on LOOPBACK:port.
+/// Start unfsd serving `dir` on `net`:`port`.
 ///
 /// `-s` single-user (all I/O as the invoking user), `-p` never register with
 /// rpcbind (that can wedge across WSL localhost forwarding), `-t` TCP only,
@@ -104,15 +105,16 @@ pub fn start_unfsd(
     exports: &Path,
     log: &Path,
     dir: &str,
+    net: Net,
     port: u16,
     ro: bool,
 ) -> Result<Child> {
-    fs::write(exports, exports_line(dir, ro)?)
+    fs::write(exports, exports_line(dir, net.client, ro)?)
         .context(format!("cannot write {}", exports.display()))?;
-    let port = port.to_string();
+    let (addr, port) = (net.bind.to_string(), port.to_string());
     let mut cmd = Command::new(unfsd);
     cmd.args([
-        "-s", "-p", "-t", "-d", "-l", LOOPBACK, "-n", &port, "-m", &port, "-e",
+        "-s", "-p", "-t", "-d", "-l", &addr, "-n", &port, "-m", &port, "-e",
     ])
     .arg(exports);
     sys::spawn_detached(&mut cmd, log).context(format!("cannot start {}", unfsd.display()))
@@ -127,13 +129,14 @@ pub fn server_current(cfg: &Config, pid: i32) -> bool {
     fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == want)
 }
 
-/// A free port: not reserved by one of our shares, and not in use.
+/// A free port: not reserved by one of our shares, and not in use on any
+/// address of this distro, nor on LOOPBACK by WSL's forwarder.
 pub fn alloc_port(cfg: &Config, store: &Store) -> Result<u16> {
     let base = cfg.base_port()?;
     let used = store.used_ports();
     let last = base + (PORT_RANGE - 1);
     (base..=last)
-        .find(|p| !used.contains(p) && !sys::port_is_up(*p))
+        .find(|p| !used.contains(p) && !sys::tcp_listening(*p) && !sys::port_is_up(LOOPBACK, *p))
         .ok_or_else(|| crate::ui::Error(format!("no free port in range {base}-{last}")))
 }
 
@@ -169,13 +172,13 @@ mod tests {
     #[test]
     fn exports() {
         assert_eq!(
-            exports_line("/a b", false).unwrap(),
+            exports_line("/a b", LOOPBACK, false).unwrap(),
             "\"/a b\" 127.0.0.1(rw,no_root_squash,insecure)\n"
         );
         assert_eq!(
-            exports_line("/d", true).unwrap(),
-            "\"/d\" 127.0.0.1(ro,insecure)\n"
+            exports_line("/d", Ipv4Addr::new(10, 0, 0, 3), true).unwrap(),
+            "\"/d\" 10.0.0.3(ro,insecure)\n"
         );
-        assert!(exports_line("/a\"b", false).is_err());
+        assert!(exports_line("/a\"b", LOOPBACK, false).is_err());
     }
 }

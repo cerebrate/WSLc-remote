@@ -4,8 +4,8 @@
 //!
 //! wslc runs containers in a separate VM, so a `-v` host bind crosses that
 //! boundary over virtiofs, which is slow for trees with many small files.
-//! wslc-remote serves each host bind over NFS on 127.0.0.1 instead (see
-//! `share`), and can bridge WSLg into containers (see `wslg`).
+//! wslc-remote serves each host bind over NFS on 127.0.0.1 instead, or on
+//! another address the VM can reach (see `share` and `net`), and can bridge WSLg into containers (see `wslg`).
 //!
 //! Dispatch:
 //!   run, create    host binds are NFS-ified, `--wslg` is applied, then the
@@ -22,6 +22,7 @@ mod args;
 mod cmd;
 mod compat;
 mod config;
+mod net;
 mod nfs;
 mod paths;
 mod share;

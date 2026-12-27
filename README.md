@@ -66,10 +66,18 @@ Remove with `sudo apt remove wslc-remote`.
 ## Requirements
 
 - WSL with container support (provides `wslc.exe`)
-- **WSL localhost forwarding** between the container runtime VM and your distro. Both
-  `networkingMode=mirrored` and `networkingMode=virtioproxy` (`Consomme`) are supported.
-  Run `wslc _check` to test the actual connection instead of relying on the configured
-  mode name. After changing `%USERPROFILE%\.wslconfig`, run `wsl --shutdown`.
+- **A network path from the container runtime VM to your distro.** By default wslc-remote
+  probes for one, so you don't need to pick a networking mode:
+  1. `127.0.0.1` via WSL localhost forwarding, as in `networkingMode=mirrored` and
+     `networkingMode=virtioproxy` (`Consomme`); if that fails,
+  2. one of your distro's own IPv4 addresses (e.g. with bridged networking). The NFS server
+     then listens on that address only and admits only the runtime VM's address. It is
+     unauthenticated, so use this on networks you trust.
+
+  The result is cached and re-checked when your address changes. Run `wslc _check` to see what
+  was found; force a choice with `WSLC_REMOTE_ADDR`. After changing
+  `%USERPROFILE%\.wslconfig`, run `wsl --shutdown`. [GUI apps](#gui-apps-wslg) always need
+  `127.0.0.1`: WSLg's X server has no authentication, so it is never put on another address.
 - **`wslc-remote-unfsd`**: the [UNFS3](https://github.com/unfs3/unfs3) userspace NFSv3 server,
   built from its official release with wslc-remote's patches. This is the only extra
   dependency. The installer builds it (about a minute) into the install directory and
@@ -180,8 +188,8 @@ wslc _unserve ~/proj        # stop serving
 ```
 
 Mount the export in a `wslc` session with `mount -i -t nfs -o
-vers=3,addr=127.0.0.1,port=PORT,mountport=PORT,mountvers=3,mountproto=tcp,proto=tcp,nolock,hard
-:EXPORT TARGET`. A server is shared by `_serve` and `run -v` of the same directory, and it keeps
+vers=3,addr=ADDRESS,port=PORT,mountport=PORT,mountvers=3,mountproto=tcp,proto=tcp,nolock,hard
+:EXPORT TARGET`, with the address, port and export `_serve` reports. A server is shared by `_serve` and `run -v` of the same directory, and it keeps
 running until neither needs it: `_unserve` leaves it up while a `wslc` volume still uses it, and
 `wslc volume remove` leaves it up while it's still `_serve`d.
 
@@ -196,7 +204,7 @@ For each host bind mount, wslc-remote:
 3. rewrites your `-v /host/dir:/ctr` into `-v <volume>:/ctr` and execs the real `wslc`.
 
 The container sees an ordinary bind mount. Traffic goes over NFS on `127.0.0.1` through WSL
-localhost forwarding instead of virtiofs. Shares are reused across runs, brought back by
+localhost forwarding (or your distro's address, if loopback is unreachable) instead of virtiofs. Shares are reused across runs, brought back by
 `start`/`restart`/`exec` when their server or mount is gone, and torn down with their volume.
 
 ## GUI apps (WSLg)
@@ -268,6 +276,8 @@ apps on localhost.
 |---|---|---|
 | `WSLC` | `wslc.exe` on PATH, else `/mnt/c/Program Files/WSL/wslc.exe` | path to the real wslc CLI |
 | `WSLC_REMOTE_UNFSD` | `wslc-remote-unfsd` next to `wslc`, else on PATH | path to a patched unfsd binary (see Requirements) |
+| `WSLC_REMOTE_ADDR` | `auto` | address the runtime VM uses to reach the NFS server: `auto` (loopback, else a reachable address of this distro) or an IPv4 address |
+| `WSLC_REMOTE_CLIENT` | detected | client address the NFS export admits (only with a non-loopback `WSLC_REMOTE_ADDR`) |
 | `WSLC_REMOTE_BASE_PORT` | `12049` | first port in the range used for NFS servers |
 | `WSLC_REMOTE_STATE` | `~/.local/state/wslc-remote` | share state, logs, exports |
 | `WSLC_REMOTE_WSLG_PORT` | `12300` | first of the 3 ports used by `--wslg` (X11, PulseAudio, Wayland); give each distro its own |
@@ -311,6 +321,7 @@ The CLI tests in `tests/cli.rs` run the real binary against a stub `wslc.exe` an
 | `args.rs` | finds host binds in `-v`/`--volume`/`--mount` and `--wslg` before the image, and rewrites them (WSLg socket binds turn on `--wslg`) |
 | `compat.rs` | docker's meaning for host files, missing sources, `-e NAME`, `--env-file` and `--cidfile`; Windows-drive directories bound by their Windows path |
 | `share.rs` | serves a directory and mounts it on a guest volume; reuse, teardown, reconciliation |
+| `net.rs` | finds the address the runtime VM can reach this distro on |
 | `nfs.rs`, `state.rs` | unfsd command line, volume names, ports; per-share state files |
 | `wslg/` | `--wslg`: distro-side bridges, the in-VM relay and its `FROM scratch` image |
 | `cmd/` | `run`, `start`/`restart`/`exec` (`lifecycle`), `volume`, `_check`, `_serve`/`_unserve`/`_served` |

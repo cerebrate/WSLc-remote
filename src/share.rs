@@ -2,14 +2,16 @@
 //! guest volume's backing store in the runtime VM.
 //!
 //! Data path: container ── wslc guest volume ── NFS mount on the volume's
-//! backing store (runtime VM, 127.0.0.1) ── WSL localhost forwarding ── unfsd
-//! (this distro) ── ext4 files.
+//! backing store (runtime VM) ── WSL localhost forwarding, or this distro's
+//! own address (see `net`) ── unfsd (this distro) ── ext4 files.
 
+use std::cell::OnceCell;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
 use crate::config::{Config, LOOPBACK};
+use crate::net::{self, Net};
 use crate::nfs::{
     alloc_port, mount_opts, mount_test, reach_snippet, server_current, start_unfsd, vol_name_for,
 };
@@ -24,12 +26,15 @@ pub struct Shares<'a> {
     pub cfg: &'a Config,
     pub wslc: &'a Wslc,
     pub store: Store,
+    /// The network path, once resolved.
+    net: OnceCell<Net>,
 }
 
 /// A running server for a directory.
 pub struct Served {
     pub dir: String,
     pub key: String,
+    pub net: Net,
     pub port: u16,
     pub pid: i32,
     pub ro: bool,
@@ -45,6 +50,7 @@ impl<'a> Shares<'a> {
             cfg,
             wslc,
             store: Store::new(cfg.state_dir.clone()),
+            net: OnceCell::new(),
         }
     }
 
@@ -65,13 +71,28 @@ impl<'a> Shares<'a> {
 
     pub fn healthy(&self, key: &str, share: &Share) -> Option<(i32, u16)> {
         let pid = self.live_pid(key, share)?;
-        let port = share.port.filter(|&p| sys::port_is_up(p))?;
+        let port = share.port.filter(|&p| sys::port_is_up(share.net.bind, p))?;
         Some((pid, port))
     }
 
-    /// Start (or reuse) the unfsd serving `dir_arg` on LOOPBACK, without
-    /// mounting it anywhere. The share's state keeps its existing owners.
+    /// The network path to serve on, found (or read from its cache) on first use.
+    fn net(&self) -> Result<Net> {
+        if let Some(&net) = self.net.get() {
+            return Ok(net);
+        }
+        let net = net::resolve(self.cfg, self.wslc, &self.store)?;
+        Ok(*self.net.get_or_init(|| net))
+    }
+
+    /// Start (or reuse) the unfsd serving `dir_arg` where the runtime VM can
+    /// reach it, without mounting it anywhere. The share's state keeps its
+    /// existing owners.
     pub fn serve(&self, dir_arg: &str, ro: bool) -> Result<Served> {
+        self.serve_on(dir_arg, ro, None)
+    }
+
+    /// `serve`, on `net` if given.
+    fn serve_on(&self, dir_arg: &str, ro: bool, net: Option<Net>) -> Result<Served> {
         self.store.ensure()?;
         let Some(unfsd) = self.cfg.unfsd_path() else {
             bail!("{}", self.cfg.unfsd_missing())
@@ -81,19 +102,27 @@ impl<'a> Shares<'a> {
             .and_then(|p| p.into_os_string().into_string().ok())
             .ok_or_else(|| Error(format!("no such directory: {dir_arg}")))?;
         let key = vol_name_for(&dir, ro);
+        let net = match net {
+            Some(net) => net,
+            None => self.net()?,
+        };
         let prev = self.store.load(&key).unwrap_or_default();
 
         if let Some((pid, port)) = self.healthy(&key, &prev) {
-            if server_current(self.cfg, pid) {
+            if prev.net != net {
+                log!("moving the NFS server for {dir} to {}", net.bind);
+            } else if server_current(self.cfg, pid) {
                 return Ok(Served {
                     dir,
                     key,
+                    net,
                     port,
                     pid,
                     ro,
                 });
+            } else {
+                log!("restarting the NFS server for {dir}: it runs an outdated unfsd");
             }
-            log!("restarting the NFS server for {dir}: it runs an outdated unfsd");
         }
         if let Some(pid) = self.live_pid(&key, &prev) {
             sys::terminate(pid);
@@ -106,12 +135,15 @@ impl<'a> Shares<'a> {
         // NFS mount still using it (say, under a container that kept running
         // through `wsl --shutdown`) then reconnects to the new server by itself,
         // since NFSv3 is stateless and unfsd's file handles outlive the server.
+        // Not on another address: a mount can't follow there, and a new port
+        // tells it (see `mount_test`) from one that uses this server.
         let mut started = None;
         if let Some(port) = prev
             .port
-            .filter(|&p| !sys::tcp_listening(p) && !sys::port_is_up(p))
+            .filter(|_| prev.net.bind == net.bind)
+            .filter(|&p| !sys::tcp_listening(p) && !sys::port_is_up(LOOPBACK, p))
         {
-            match self.start_server(&unfsd, &key, &dir, port, ro) {
+            match self.start_server(&unfsd, &key, &dir, net, port, ro) {
                 Ok(pid) => started = Some((port, pid)),
                 Err(e) => warn!("{e}; serving {dir} on another port"),
             }
@@ -120,7 +152,7 @@ impl<'a> Shares<'a> {
             Some(s) => s,
             None => {
                 let port = alloc_port(self.cfg, &self.store)?;
-                match self.start_server(&unfsd, &key, &dir, port, ro) {
+                match self.start_server(&unfsd, &key, &dir, net, port, ro) {
                     Ok(pid) => (port, pid),
                     Err(e) => {
                         // A share with a wslc volume is kept as it is: its
@@ -138,6 +170,7 @@ impl<'a> Shares<'a> {
 
         let share = Share {
             dir: dir.clone(),
+            net,
             port: Some(port),
             pid: Some(pid),
             ro,
@@ -147,20 +180,38 @@ impl<'a> Shares<'a> {
         Ok(Served {
             dir,
             key,
+            net,
             port,
             pid,
             ro,
         })
     }
 
-    /// Start unfsd serving `dir` on LOOPBACK:`port` and wait until it listens.
-    fn start_server(&self, unfsd: &Path, key: &str, dir: &str, port: u16, ro: bool) -> Result<i32> {
+    /// Start unfsd serving `dir` on `net`:`port` and wait until it listens.
+    fn start_server(
+        &self,
+        unfsd: &Path,
+        key: &str,
+        dir: &str,
+        net: Net,
+        port: u16,
+        ro: bool,
+    ) -> Result<i32> {
+        let addr = net.bind;
         log!(
-            "serving {dir} over NFS on {LOOPBACK}:{port}{}",
+            "serving {dir} over NFS on {addr}:{port}{}",
             if ro { " (read-only)" } else { "" }
         );
         let log = self.store.log_path(key);
-        let mut child = start_unfsd(unfsd, &self.store.exports_path(key), &log, dir, port, ro)?;
+        let mut child = start_unfsd(
+            unfsd,
+            &self.store.exports_path(key),
+            &log,
+            dir,
+            net,
+            port,
+            ro,
+        )?;
         let pid = child.id() as i32;
 
         // Wait for OUR server. Stop the moment it exits (e.g. it couldn't bind
@@ -169,9 +220,9 @@ impl<'a> Shares<'a> {
         let mut exited = false;
         sys::wait_until(Duration::from_secs(5), || {
             exited = child.try_wait().ok().flatten().is_some();
-            exited || sys::port_is_up(port)
+            exited || sys::port_is_up(addr, port)
         });
-        if exited || !sys::port_is_up(port) {
+        if exited || !sys::port_is_up(addr, port) {
             // Kill and reap through `child`: once reaped, its pid may be reused.
             let _ = child.kill();
             let _ = child.wait();
@@ -182,7 +233,7 @@ impl<'a> Shares<'a> {
                 );
             }
             bail!(
-                "NFS server did not come up on {LOOPBACK}:{port} (see {})",
+                "NFS server did not come up on {addr}:{port} (see {})",
                 log.display()
             );
         }
@@ -232,11 +283,13 @@ impl<'a> Shares<'a> {
             "T={data}; if {current}; then exit 0; fi; if grep -q \" $T nfs \" /proc/mounts; then umount -f \"$T\" 2>/dev/null || umount -l \"$T\"; fi; mkdir -p \"$T\"; {reach}; mount -i -t nfs -o {opts} {src} \"$T\"",
             data = volume_data(&vol),
             current = mount_test(s.port, ino),
-            reach = reach_snippet(s.port),
-            opts = mount_opts(s.port),
+            reach = reach_snippet(s.net.bind, s.port),
+            opts = mount_opts(s.net.bind, s.port),
             src = sh_quote(&format!(":{}", s.dir)),
         );
         if !self.wslc.sh_visible(&script) {
+            // The network path may have changed: probe it again next time.
+            net::forget(self.cfg);
             // An existing share is kept for its containers: the next run or
             // start tries again.
             if !existing {
@@ -267,6 +320,7 @@ impl<'a> Shares<'a> {
         let share = Share {
             dir: s.dir.clone(),
             volume: vol.clone(),
+            net: s.net,
             port: Some(s.port),
             pid: Some(s.pid),
             ro,
@@ -305,7 +359,8 @@ impl<'a> Shares<'a> {
     /// Bring back the servers of the shares mounted on volumes whose server
     /// is gone (`wsl --shutdown` stops them), each on its recorded port, which
     /// the runtime VM's mounts still use and reconnect to. The mounts aren't
-    /// touched, so the runtime VM isn't asked anything. Problems are warnings:
+    /// touched, so the runtime VM isn't asked anything, unless this distro no
+    /// longer has the address a share was served on. Problems are warnings:
     /// the command that follows runs anyway.
     pub fn revive_servers(&self) {
         let dead: Vec<(String, Share)> = self
@@ -327,7 +382,13 @@ impl<'a> Shares<'a> {
             }
         };
         for (key, s) in dead {
-            match require_dir(&key, &s.dir).and_then(|_| self.serve(&s.dir, s.ro)) {
+            let net = Some(s.net).filter(Net::usable);
+            match require_dir(&key, &s.dir).and_then(|_| self.serve_on(&s.dir, s.ro, net)) {
+                Ok(sv) if sv.net.bind != s.net.bind => warn!(
+                    "share '{key}' is now served on {}, as {} is no longer this distro's address: containers still using it must be restarted",
+                    sv.net.bind,
+                    s.net.bind
+                ),
                 Ok(sv) if Some(sv.port) != s.port => warn!(
                     "share '{key}' is now served on port {}, as its port was taken: containers still using it must be restarted",
                     sv.port

@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -71,9 +71,9 @@ pub fn tcp_listening(port: u16) -> bool {
     })
 }
 
-/// A TCP connection to 127.0.0.1:`port` succeeds.
-pub fn port_is_up(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+/// A TCP connection to `ip`:`port` succeeds.
+pub fn port_is_up(ip: Ipv4Addr, port: u16) -> bool {
+    let addr = SocketAddr::from((ip, port));
     TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok()
 }
 

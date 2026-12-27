@@ -1,6 +1,6 @@
 //! `wslc _help`.
 
-use crate::config::{Config, LOOPBACK, UNFSD_NAME};
+use crate::config::{Config, UNFSD_NAME};
 
 pub fn text(cfg: &Config) -> String {
     let base = cfg.base_port_display();
@@ -39,8 +39,8 @@ wslc-remote-only commands. They all start with '_' so they can never collide
 with a current or future 'wslc' subcommand (bare names like 'status' are NOT
 intercepted — they pass straight through to 'wslc'):
   _check                     Check that all dependencies are present
-  _serve DIR [--ro] [--json] Serve DIR over NFS on {LOOPBACK} without mounting it,
-                             for tools that mount it themselves; prints the port
+  _serve DIR [--ro] [--json] Serve DIR over NFS without mounting it, for tools
+                             that mount it themselves; prints the address, port
                              and export (as JSON with --json). Reuses a running
                              server for DIR.
   _unserve DIR [--ro]        Stop serving DIR (kept while a wslc volume uses it)
@@ -64,13 +64,17 @@ up for later runs; WSLg's X server has no authentication, so anything that can
 reach this distro's localhost can use it until 'wslc _wslg down'.
 
 Dependency: '{UNFSD_NAME}', UNFS3's userspace NFSv3 server built with
-wslc-remote's patches by install.sh. Everything else (wslc, WSL localhost
-forwarding, runtime NFS client) is part of a working setup. A stock unfsd isn't
+wslc-remote's patches by install.sh. Everything else (wslc, a network path
+from the runtime VM, runtime NFS client) is part of a working setup. A stock unfsd isn't
 used: it empties files the container opens to append. Run 'wslc _check' to
 verify everything is in place.
 
 Env: WSLC_REMOTE_BASE_PORT (default {base}), WSLC_REMOTE_STATE (default {state}),
      WSLC_REMOTE_UNFSD (patched unfsd path), WSLC (path to the real wslc.exe),
+     WSLC_REMOTE_ADDR (where NFS servers listen; default auto: loopback, else an
+                       address of this distro the runtime VM can reach),
+     WSLC_REMOTE_CLIENT (client their exports admit when WSLC_REMOTE_ADDR is set;
+                         default: detected),
      WSLC_REMOTE_WSLG_PORT (default 12300; --wslg uses it and the next two ports;
                             give each distro its own)
 

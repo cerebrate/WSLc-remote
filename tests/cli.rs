@@ -16,7 +16,8 @@ const STUB_WSLC: &str = r#"#!/usr/bin/env bash
 # (the inode of the directory it reaches), volumes (one name per line), users
 # (output of `docker ps` for any volume filter), inspect (what the runtime VM
 # says of the containers `start` names); $STUB_UMOUNT_FAIL makes unmounting
-# fail.
+# fail. Network probes really run here (`sh` is bash, for /dev/tcp);
+# $STUB_NO_LOOPBACK makes the ones to 127.0.0.1 fail, $STUB_NO_NETWORK all.
 (IFS='|'; printf '%s\n' "$*") >>"$STUB_DIR/calls"
 printf '%s\n' "${WSLENV-}" >"$STUB_DIR/wslenv"
 cd "$STUB_DIR" || exit 1
@@ -31,6 +32,10 @@ case "$*" in
     re=',port=([0-9]+)\[.* = ([0-9]+) \]'
     [[ "$*" =~ $re ]] && grep -q ",port=${BASH_REMATCH[1]} " mounted 2>/dev/null \
       && [ "$(cat mounted_ino)" = "${BASH_REMATCH[2]}" ] ;;
+  *"/dev/tcp/"*)
+    [ -n "$STUB_NO_NETWORK" ] && exit 1
+    [ -n "$STUB_NO_LOOPBACK" ] && [[ "$*" == *"/dev/tcp/127.0.0.1/"* ]] && exit 1
+    bash -c "${*: -1}" ;;
   *"docker inspect --type container"*) cat inspect 2>/dev/null; echo @mounts; cat mounted 2>/dev/null; true ;;
   *"/proc/mounts"*) [ -e mounted ] && cat mounted ;;
   "volume create --driver guest "*) echo "$5" >>volumes ;;
@@ -59,8 +64,8 @@ printf '%s\n' "${p//\//\\}"
 const STUB_UNFSD: &str = r#"
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let port = &args[args.iter().position(|a| a == "-n").unwrap() + 1];
-    let l = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    let arg = |name| &args[args.iter().position(|a| a == name).unwrap() + 1];
+    let l = std::net::TcpListener::bind(format!("{}:{}", arg("-l"), arg("-n"))).unwrap();
     for c in l.incoming() {
         drop(c);
     }
@@ -108,6 +113,10 @@ impl Env {
         fs::create_dir_all(root.join("bin")).unwrap();
         write_exe(&root.join("wslc.exe"), STUB_WSLC);
         write_exe(&root.join("bin/wslpath"), STUB_WSLPATH);
+        write_exe(
+            &root.join("bin/sh"),
+            "#!/usr/bin/env bash\nexec bash \"$@\"\n",
+        );
         build_stub_unfsd(&root.join("unfsd"));
         let base_port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -1029,4 +1038,203 @@ fn prune_all_unmounts_unused_shares_first() {
         .status
         .success());
     assert!(env.root.join("mounted").exists());
+}
+
+/// This machine's own address, as the default route sees it.
+fn own_addr() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("1.1.1.1:53").ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    if ip.is_loopback() {
+        eprintln!("skipping: no address but loopback");
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+fn probes(calls: &[String]) -> usize {
+    calls
+        .iter()
+        .filter(|c| c.contains("/dev/tcp/") && !c.contains("mount -i"))
+        .count()
+}
+
+#[test]
+fn loopback_is_preferred_and_cached() {
+    let Some(env) = Env::new("net-lo") else {
+        return;
+    };
+    let bind = format!("{}:/w", env.proj());
+    assert!(env.run(&["run", "-v", &bind, "img"]).status.success());
+    assert_eq!(probes(&env.calls()), 1);
+    assert_eq!(
+        fs::read_to_string(env.root.join("state/net.env")).unwrap(),
+        "CACHED_BIND=127.0.0.1\nCACHED_CLIENT=127.0.0.1\n"
+    );
+    env.clear_calls();
+    assert!(env.run(&["run", "-v", &bind, "img"]).status.success());
+    assert_eq!(probes(&env.calls()), 0);
+}
+
+#[test]
+fn falls_back_to_the_distro_address() {
+    let Some(env) = Env::new("net-own") else {
+        return;
+    };
+    let Some(addr) = own_addr() else { return };
+    let (proj, key) = (env.proj(), key_for(&env.proj()));
+    let bind = format!("{proj}:/w");
+    let run = |args: &[&str]| {
+        let o = env.cmd(args).env("STUB_NO_LOOPBACK", "1").output().unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        o
+    };
+
+    let o = run(&["run", "-v", &bind, "img"]);
+    assert!(
+        stderr(&o).contains(&format!(
+            "listening on {addr} (not loopback), restricted to client {addr}"
+        )),
+        "{}",
+        stderr(&o)
+    );
+    // The export admits only the runtime VM, and the VM mounts that address.
+    let exports = fs::read_to_string(env.root.join(format!("state/{key}.exports"))).unwrap();
+    assert_eq!(
+        exports,
+        format!("\"{proj}\" {addr}(rw,no_root_squash,insecure)\n")
+    );
+    assert!(env
+        .calls()
+        .iter()
+        .any(|c| c.contains("mount -i -t nfs") && c.contains(&format!("addr={addr},"))));
+
+    // Reused without probing again, and reported where it is.
+    let pid = env.pid(&key);
+    env.clear_calls();
+    let o = run(&["run", "-v", &bind, "img"]);
+    assert!(stderr(&o).contains("reusing share"), "{}", stderr(&o));
+    assert_eq!((env.pid(&key), probes(&env.calls())), (pid, 0));
+    let json = stdout(&run(&["_served", "--json"]));
+    assert!(
+        json.contains(&format!("\"address\":\"{addr}\"")) && json.contains("\"running\":true"),
+        "{json}"
+    );
+
+    // `exec` brings a gone server back where the mount expects it, without
+    // asking the runtime VM.
+    let port = env.port(&key);
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    sleep(Duration::from_millis(300));
+    env.clear_calls();
+    run(&["exec", "web", "ls"]);
+    assert_eq!(env.calls(), ["exec|web|ls"]);
+    assert_eq!(env.port(&key), port);
+    assert!(TcpListener::bind(format!("{addr}:{port}")).is_err());
+}
+
+#[test]
+fn a_share_follows_a_changed_address() {
+    let Some(env) = Env::new("net-move") else {
+        return;
+    };
+    let Some(addr) = own_addr() else { return };
+    let key = key_for(&env.proj());
+    let bind = format!("{}:/w", env.proj());
+    assert!(env.run(&["run", "-v", &bind, "img"]).status.success());
+    let (pid, port) = (env.pid(&key), env.port(&key));
+
+    // A cached address this distro no longer has is probed again.
+    fs::write(
+        env.root.join("state/net.env"),
+        "CACHED_BIND=192.0.2.250\nCACHED_CLIENT=192.0.2.250\n",
+    )
+    .unwrap();
+    env.clear_calls();
+    let o = env
+        .cmd(&["run", "-v", &bind, "img"])
+        .env("STUB_NO_LOOPBACK", "1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    // Another port, so the mount of the old server isn't taken for this one's.
+    assert_ne!(env.port(&key), port);
+    assert!(mounts_again(&env.calls()), "{:?}", env.calls());
+    assert!(env.state(&key).unwrap().contains(&format!("ADDR={addr}")));
+    sleep(Duration::from_millis(300));
+    assert!(!alive(pid));
+}
+
+#[test]
+fn address_settings() {
+    let Some(env) = Env::new("net-set") else {
+        return;
+    };
+    let Some(addr) = own_addr() else { return };
+    let key = key_for(&env.proj());
+    let bind = format!("{}:/w", env.proj());
+    let run = |a: &str, client: &str| {
+        env.cmd(&["run", "-v", &bind, "img"])
+            .env("WSLC_REMOTE_ADDR", a)
+            .env("WSLC_REMOTE_CLIENT", client)
+            .output()
+            .unwrap()
+    };
+    let exports = || fs::read_to_string(env.root.join(format!("state/{key}.exports"))).unwrap();
+
+    assert!(run(&addr, "").status.success());
+    assert!(exports().contains(&format!(" {addr}(rw")), "{}", exports());
+    assert!(run(&addr, "10.9.8.7").status.success());
+    assert!(exports().contains(" 10.9.8.7(rw"), "{}", exports());
+    // A forced address isn't cached: unsetting it goes back to detection.
+    assert!(!env.root.join("state/net.env").exists());
+
+    let o = run("nonsense", "");
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("WSLC_REMOTE_ADDR must be"));
+}
+
+#[test]
+fn no_reachable_address_is_an_error() {
+    let Some(env) = Env::new("net-none") else {
+        return;
+    };
+    let o = env
+        .cmd(&["run", "-v", &format!("{}:/w", env.proj()), "img"])
+        .env("STUB_NO_NETWORK", "1")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("cannot reach this distro"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!env.calls().iter().any(|c| c.starts_with("run|")));
+}
+
+#[test]
+fn check_reports_and_caches_the_address() {
+    let Some(env) = Env::new("net-check") else {
+        return;
+    };
+    let Some(addr) = own_addr() else { return };
+    let cache = || fs::read_to_string(env.root.join("state/net.env")).unwrap();
+    let o = env
+        .cmd(&["_check"])
+        .env("STUB_NO_LOOPBACK", "1")
+        .output()
+        .unwrap();
+    let out = stdout(&o);
+    assert!(out.contains("probed 127.0.0.1: unreachable"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "can reach this distro on {addr} (client {addr}) — not loopback"
+        )),
+        "{out}"
+    );
+    assert!(cache().contains(&format!("CACHED_BIND={addr}")));
+    // Loopback works again: `_check` ignores the cache and refreshes it.
+    env.run(&["_check"]);
+    assert!(cache().contains("CACHED_BIND=127.0.0.1"));
 }

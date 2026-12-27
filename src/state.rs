@@ -7,14 +7,17 @@
 //!
 //! ```text
 //! DIR PORT PID RO  the served directory and its unfsd
+//! ADDR CLIENT      where the unfsd listens and the client it admits, if not 127.0.0.1
 //! VOLUME           the wslc guest volume NFS-mounted from it (`run`/`create`), or empty
 //! SERVED           1 if it was also requested with `_serve`
 //! ```
 //! A server is stopped only once neither owner (VOLUME, SERVED) still needs it.
 
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
+use crate::net::Net;
 use crate::paths::sh_quote;
 use crate::ui::{Context, Result};
 
@@ -22,6 +25,7 @@ use crate::ui::{Context, Result};
 pub struct Share {
     pub dir: String,
     pub volume: String,
+    pub net: Net,
     pub port: Option<u16>,
     pub pid: Option<i32>,
     pub ro: bool,
@@ -35,6 +39,8 @@ impl Share {
             ("DIR", self.dir.clone()),
             ("VOLUME", self.volume.clone()),
             ("PORT", num(self.port.map(|p| p.to_string()))),
+            ("ADDR", self.net.bind.to_string()),
+            ("CLIENT", self.net.client.to_string()),
             ("PID", num(self.pid.map(|p| p.to_string()))),
             ("RO", if self.ro { "ro" } else { "" }.to_string()),
             ("SERVED", if self.served { "1" } else { "" }.to_string()),
@@ -46,16 +52,26 @@ impl Share {
 
     pub fn from_env(text: &str) -> Share {
         let mut s = Share::default();
+        let (mut addr, mut client) = (None, None);
         for (k, v) in parse_assignments(text) {
             match k.as_str() {
                 "DIR" => s.dir = v,
                 "VOLUME" => s.volume = v,
                 "PORT" => s.port = v.parse().ok(),
+                "ADDR" => addr = v.parse().ok(),
+                "CLIENT" => client = v.parse().ok(),
                 "PID" => s.pid = v.parse().ok(),
                 "RO" => s.ro = v == "ro",
                 "SERVED" => s.served = v == "1",
                 _ => {}
             }
+        }
+        // The bash implementation recorded ADDR but not the client.
+        if let Some(bind) = addr.filter(|a| *a != Net::LOCAL.bind) {
+            s.net = Net {
+                bind,
+                client: client.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            };
         }
         s
     }
@@ -333,6 +349,10 @@ mod tests {
         let s = Share::from_env(text);
         assert_eq!(s.dir, "/home/me/my dir");
         assert_eq!(s.volume, "");
+        assert_eq!(s.net, Net::LOCAL);
+        let old = Share::from_env("ADDR=10.0.0.2\n").net;
+        assert_eq!(old.bind, Ipv4Addr::new(10, 0, 0, 2));
+        assert!(!old.usable());
         assert_eq!(
             (s.port, s.pid, s.ro, s.served),
             (Some(12049), Some(3581), true, true)
@@ -350,6 +370,10 @@ mod tests {
             let s = Share {
                 dir: dir.into(),
                 volume: "wslcr_x".into(),
+                net: Net {
+                    bind: Ipv4Addr::new(10, 0, 0, 2),
+                    client: Ipv4Addr::new(10, 0, 0, 3),
+                },
                 port: Some(1),
                 pid: None,
                 ro: false,

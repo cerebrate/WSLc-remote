@@ -1,6 +1,6 @@
 //! `wslc _check`: the patched unfsd, the wslc pieces wslc-remote relies on,
-//! and a real loopback probe between the runtime VM and this distro (reach a
-//! server, then mount it and append to a file). No installs, and no
+//! and a real probe between the runtime VM and this distro (find an address it can
+//! reach a server on, then mount it and append to a file). No installs, and no
 //! assumptions about the networking mode.
 
 use std::fs;
@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::config::{Config, LOOPBACK};
+use crate::net::{self, Net};
 use crate::nfs::{alloc_port, mount_opts, reach_snippet, start_unfsd};
 use crate::paths::{make_temp_dir, sh_quote};
 use crate::state::Store;
@@ -58,21 +59,48 @@ pub fn main(cfg: &Config, wslc: &Wslc) -> Result<i32> {
 }
 
 /// Serve a scratch directory and use it from the runtime VM. The whole data
-/// path depends on the VM reaching this distro over 127.0.0.1. The server log
+/// path depends on the VM reaching this distro (see `net`). The server log
 /// is kept if the probe fails, for the messages that point to it.
 fn probe(cfg: &Config, wslc: &Wslc, unfsd: &Path, c: &mut Checklist) -> Result<()> {
     let store = Store::new(cfg.state_dir.clone());
     store.ensure()?;
+    let Some(net) = find_net(cfg, wslc, &store, c)? else {
+        return Ok(());
+    };
     let dir = make_temp_dir("wslc-remote-check")?;
     let exports = cfg.state_dir.join("_check.exports");
     let log = cfg.state_dir.join("_check.log");
-    let passed = probe_in(cfg, wslc, unfsd, c, &store, &dir, &exports, &log);
+    let passed = probe_in(cfg, wslc, unfsd, c, &store, net, &dir, &exports, &log);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_file(&exports);
     if let Ok(true) = passed {
         let _ = fs::remove_file(&log);
     }
     passed.map(|_| ())
+}
+
+/// Find the network path afresh, and cache it, so that `run` uses exactly the
+/// address reported here.
+fn find_net(cfg: &Config, wslc: &Wslc, store: &Store, c: &mut Checklist) -> Result<Option<Net>> {
+    let (found, tried) = net::detect(cfg, wslc, store)?;
+    for (addr, client) in &tried {
+        let result = if client.is_some() {
+            "reachable"
+        } else {
+            "unreachable from the runtime VM"
+        };
+        println!("         probed {addr}: {result}");
+    }
+    match found {
+        Some(net) => net::save(cfg, net)?,
+        None => {
+            net::forget(cfg);
+            c.fail(&format!(
+                "runtime VM cannot reach this distro on {LOOPBACK} or its own addresses — check WSL networking (after changing .wslconfig, run 'wsl --shutdown'), or set WSLC_REMOTE_ADDR"
+            ));
+        }
+    }
+    Ok(found)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -82,6 +110,7 @@ fn probe_in(
     unfsd: &Path,
     c: &mut Checklist,
     store: &Store,
+    net: Net,
     dir: &Path,
     exports: &Path,
     log: &Path,
@@ -89,26 +118,34 @@ fn probe_in(
     let dir_s = dir.to_string_lossy().into_owned();
     fs::write(dir.join("probe"), "one\n")?;
     let port = alloc_port(cfg, store)?;
-    let mut server = start_unfsd(unfsd, exports, log, &dir_s, port, false)?;
+    let mut server = start_unfsd(unfsd, exports, log, &dir_s, net, port, false)?;
 
+    let addr = net.bind;
     let mut passed = false;
-    if !sys::wait_until(Duration::from_secs(3), || sys::port_is_up(port)) {
+    if !sys::wait_until(Duration::from_secs(3), || sys::port_is_up(addr, port)) {
         c.fail(&format!(
-            "could not start a local NFS server on {LOOPBACK}:{port} (see {})",
+            "could not start a local NFS server on {addr}:{port} (see {})",
             log.display()
         ));
-    } else if !wslc.sh_quiet(&reach_snippet(port)) {
+    } else if !wslc.sh_quiet(&reach_snippet(addr, port)) {
         c.fail(&format!(
-            "runtime VM cannot reach this distro on {LOOPBACK} — check WSL localhost forwarding, then run 'wsl --shutdown'"
+            "runtime VM cannot reach this distro on {addr} — check WSL networking, then run 'wsl --shutdown'"
         ));
     } else {
-        c.pass(&format!("runtime VM can reach this distro on {LOOPBACK}"));
+        c.pass(&if net.is_loopback() {
+            format!("runtime VM can reach this distro on {addr}")
+        } else {
+            format!(
+                "runtime VM can reach this distro on {addr} (client {}) — not loopback: NFS servers will listen on that address",
+                net.client
+            )
+        });
         // On a fresh mount the client hasn't looked `probe` up, so Linux 6.12+
         // turns `>>` into an UNCHECKED CREATE, which a stock unfsd answers by
         // truncating the file.
         let script = format!(
             "T=$(mktemp -d) || exit 1; mount -i -t nfs -o {opts} {src} \"$T\" || {{ rmdir \"$T\"; exit 1; }}; echo two >>\"$T/probe\"; rc=$?; umount -f \"$T\" 2>/dev/null || umount -l \"$T\"; rmdir \"$T\"; exit $rc",
-            opts = mount_opts(port),
+            opts = mount_opts(addr, port),
             src = sh_quote(&format!(":{dir_s}")),
         );
         if !wslc.sh_quiet(&script) {
