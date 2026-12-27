@@ -1,10 +1,11 @@
 #!/bin/sh
 set -e
 if [ "$1" = configure ]; then
-  if ! command -v unfsd >/dev/null 2>&1 \
-     && [ ! -x /usr/sbin/unfsd ] && [ ! -x /usr/local/sbin/unfsd ]; then
+  if ! command -v wslc-remote-unfsd >/dev/null 2>&1; then
     cat >&2 <<MSG
-wslc-remote: 'unfsd' (UNFS3) was not found and this distribution may not package it.
+wslc-remote: its patched NFS server, 'wslc-remote-unfsd', is not installed yet.
+             (A stock unfsd, from the unfs3 package or an earlier version of
+             this one, is no longer used: it can truncate files.)
              Run: sudo wslc-build-unfsd
              then verify with: wslc _check
 MSG

@@ -59,9 +59,12 @@ packaging/deb/build.sh
 sudo apt install ./packaging/deb/dist/wslc-remote_*.deb
 ```
 
-`unfsd` is pulled in automatically where your distro packages `unfs3`. Where it does not
-(e.g. Ubuntu 24.04), run `sudo wslc-build-unfsd` to build the official release.
-Remove with `sudo apt remove wslc-remote`.
+Building needs Rust's `cargo` (see [Development](#development)). Packages are for amd64 and arm64.
+
+After installing, run `sudo wslc-build-unfsd` once: it builds the patched `wslc-remote-unfsd`
+(see [Requirements](#requirements)) into `/usr/local/bin`. This also applies when upgrading from
+a package that used your distro's `unfs3`. Remove with
+`sudo apt remove wslc-remote && sudo rm -f /usr/local/bin/wslc-remote-unfsd`.
 
 ## Requirements
 
@@ -287,7 +290,8 @@ The installer also takes `--dir DIR`, `--ref TAG` (a release tag; default `lates
 
 ## Uninstall
 
-Installed the `.deb`? `sudo apt remove wslc-remote`. Installed with the script:
+Installed the `.deb`? Replace the `rm` of the programs below with
+`sudo apt remove wslc-remote && sudo rm -f /usr/local/bin/wslc-remote-unfsd`.
 
 ```sh
 wslc _wslg down --volumes   # stop the WSLg bridges and remove their volumes, if you used --wslg

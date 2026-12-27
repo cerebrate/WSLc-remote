@@ -143,7 +143,7 @@ impl Config {
             format!("userspace NFS server '{UNFSD_NAME}' not found (next to wslc or on PATH).")
         };
         format!(
-            "{first}\n  Re-run wslc-remote's install.sh to build it. A distro or stock unfsd won't do:\n  it empties existing files the container opens to append or create."
+            "{first}\n  Re-run wslc-remote's install.sh to build it (from the .deb: sudo wslc-build-unfsd). A distro or stock unfsd won't do:\n  it empties existing files the container opens to append or create."
         )
     }
 
