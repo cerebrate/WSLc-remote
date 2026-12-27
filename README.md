@@ -29,7 +29,7 @@ from a clone: it builds the clone with `cargo` (see [Development](#development))
 ### Debian / Ubuntu package (apt)
 
 On Debian and Ubuntu you can install a `.deb` instead of using the script. It puts `wslc`, the
-`container` alias and `wslc-build-unfsd` in `/usr/bin` and is managed by `apt`/`dpkg`.
+`container` alias and the patched NFS server they need in `/usr/bin`, for amd64 and arm64.
 
 **From the wsl-transdebian repository.** The latest release package should be available from
 the [wsl-transdebian](https://arkane-systems.github.io/wsl-transdebian/) apt repository. Add the
@@ -47,8 +47,8 @@ sudo apt update
 sudo apt install wslc-remote
 ```
 
-**From a release.** Every merge to `main` publishes the built `.deb` on this repository's
-[Releases page](../../releases); download it and run `sudo apt install ./wslc-remote_*.deb`.
+**From a release.** Releases on this repository's
+[Releases page](../../releases) have the built `.deb`s; download yours and run `sudo apt install ./wslc-remote_*.deb`.
 
 **Build it yourself.** If you would rather not trust a third-party repository (or a prebuilt
 binary), build the package from a checkout (details in
@@ -59,12 +59,7 @@ packaging/deb/build.sh
 sudo apt install ./packaging/deb/dist/wslc-remote_*.deb
 ```
 
-Building needs Rust's `cargo` (see [Development](#development)). Packages are for amd64 and arm64.
-
-After installing, run `sudo wslc-build-unfsd` once: it builds the patched `wslc-remote-unfsd`
-(see [Requirements](#requirements)) into `/usr/local/bin`. This also applies when upgrading from
-a package that used your distro's `unfs3`. Remove with
-`sudo apt remove wslc-remote && sudo rm -f /usr/local/bin/wslc-remote-unfsd`.
+Remove with `sudo apt remove wslc-remote`.
 
 ## Requirements
 
@@ -83,7 +78,7 @@ a package that used your distro's `unfs3`. Remove with
   `127.0.0.1`: WSLg's X server has no authentication, so it is never put on another address.
 - **`wslc-remote-unfsd`**: the [UNFS3](https://github.com/unfs3/unfs3) userspace NFSv3 server,
   built from its official release with wslc-remote's patches. This is the only extra
-  dependency. The installer builds it (about a minute) into the install directory and
+  dependency. The `.deb` includes it. The installer builds it (about a minute) into the install directory and
   installs the build dependencies with apt-get, dnf, zypper or pacman.
 
   Distro packages of unfs3 and plain source builds aren't used. When a Linux 6.12+ NFS
@@ -291,7 +286,7 @@ The installer also takes `--dir DIR`, `--ref TAG` (a release tag; default `lates
 ## Uninstall
 
 Installed the `.deb`? Replace the `rm` of the programs below with
-`sudo apt remove wslc-remote && sudo rm -f /usr/local/bin/wslc-remote-unfsd`.
+`sudo apt remove wslc-remote`.
 
 ```sh
 wslc _wslg down --volumes   # stop the WSLg bridges and remove their volumes, if you used --wslg
@@ -332,7 +327,8 @@ The CLI tests in `tests/cli.rs` run the real binary against a stub `wslc.exe` an
 | `wslc.rs`, `sys.rs`, `paths.rs`, `ui.rs`, `config.rs` | helpers for wslc.exe, processes, paths, output, env |
 
 Pushing a `v*` tag builds the static x86_64 and aarch64 binaries and publishes them as a GitHub
-release, which is what the installer downloads.
+release, which is what the installer downloads. Creating the release yourself on GitHub, with a new
+tag, also builds the `.deb`s (see [`packaging/deb/README.md`](packaging/deb/README.md#releases)).
 
 ## Support
 

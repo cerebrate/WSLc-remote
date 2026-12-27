@@ -17,13 +17,17 @@ grep -q ' ./usr/bin/wslc$' <<<"$contents" && pass "ships /usr/bin/wslc" || fail 
 grep -q 'container -> wslc' <<<"$contents" && pass "ships container alias" || fail "missing alias"
 unpacked="$(mktemp -d)"; trap 'rm -rf "$unpacked"' EXIT
 dpkg-deb -x "$deb" "$unpacked"
-helper="$unpacked/usr/bin/wslc-build-unfsd"
-check "build helper has install.sh's unfs3 patches" grep -q '^patch_unfs3_source() {$' "$helper"
-for f in "$helper" "$here"/../build.sh "$here"/../DEBIAN/postinst; do
+if command -v python3 >/dev/null; then
+  python3 "$here/nfs.py" "$unpacked/usr/bin/wslc-remote-unfsd" && pass "shipped unfsd works and keeps files" || fail "shipped unfsd"
+else
+  echo "skip: python3 missing, unfsd not tested"
+fi
+grep -q 'UNFS3 user-space' "$unpacked/usr/share/doc/wslc-remote/copyright" && pass "ships unfs3's license" || fail "missing unfs3 license"
+for f in "$here"/../build.sh "$here"/../build-unfsd.sh; do
   bash -n "$f" || fail "syntax $f"
 done; pass "shell syntax"
 if command -v shellcheck >/dev/null; then
-  shellcheck -S warning "$helper" "$here"/../build.sh "$here"/../DEBIAN/postinst && pass shellcheck || fail shellcheck
+  shellcheck -S warning "$here"/../build.sh "$here"/../build-unfsd.sh && pass shellcheck || fail shellcheck
 fi
 command -v lintian >/dev/null && { lintian --no-tag-display-limit "$deb" || true; }
 
@@ -44,23 +48,16 @@ printf '#!/bin/sh\necho "fake-wslc $*"\n' >"$fake"; chmod +x "$fake"
 [[ "$(WSLC="$fake" wslc images -q)" == "fake-wslc images -q" ]] && pass "passthrough to real wslc" || fail "passthrough"
 [[ "$(WSLC="$fake" container ps)" == "fake-wslc ps" ]] && pass "alias passthrough" || fail "alias passthrough"
 
-# The helper builds the patched unfsd where wslc finds it, and a stock one on
-# PATH is never picked up (it truncates files).
-unfsd=/usr/local/bin/wslc-remote-unfsd
-if [[ -e $unfsd ]]; then
-  echo "skip: $unfsd already exists"
-else
-  install -D -m 0755 /dev/stdin "$unpacked/stock/unfsd" <<<$'#!/bin/sh\nexit 0'
-  out="$(WSLC="$fake" PATH="$unpacked/stock:$PATH" wslc _check 2>&1 || true)"
-  grep -q "'wslc-remote-unfsd' not found" <<<"$out" && pass "stock unfsd is not used" || fail "stock unfsd: $out"
-  wslc-build-unfsd >"$unpacked/build.log" 2>&1 || { tail -n 40 "$unpacked/build.log"; fail "wslc-build-unfsd"; }
-  out="$(WSLC="$fake" wslc _check 2>&1 || true)"
-  grep -q "userspace NFS server: $unfsd" <<<"$out" && pass "wslc finds the unfsd that wslc-build-unfsd builds" || fail "built unfsd: $out"
-  rm -f "$unfsd"
-fi
+# wslc uses the unfsd the package ships, whatever others are on PATH: a stock
+# one truncates files.
+for n in unfsd wslc-remote-unfsd; do
+  install -D -m 0755 /dev/stdin "$unpacked/other/$n" <<<$'#!/bin/sh\nexit 0'
+done
+out="$(WSLC="$fake" PATH="$unpacked/other:$PATH" wslc _check 2>&1 || true)"
+grep -q 'userspace NFS server: /usr/bin/wslc-remote-unfsd' <<<"$out" && pass "wslc uses the shipped unfsd" || fail "unfsd: $out"
 
 # Remove / purge cleanly
 apt-get remove -y wslc-remote >/dev/null
-[[ ! -e /usr/bin/wslc && ! -e /usr/bin/container ]] && pass "remove deletes files" || fail "remove left files"
+[[ -z "$(ls -d /usr/bin/wslc* /usr/bin/container 2>/dev/null)" ]] && pass "remove deletes files" || fail "remove left files"
 dpkg -P wslc-remote >/dev/null 2>&1; pass "purge"
 echo "all tests passed"

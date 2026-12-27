@@ -158,7 +158,7 @@ fn probe_in(
             passed = true;
         } else {
             c.fail(&format!(
-                "NFS server '{}' emptied an existing file opened to append — it lacks wslc-remote's patch; re-run install.sh (from the .deb: sudo wslc-build-unfsd){}",
+                "NFS server '{}' emptied an existing file opened to append — it lacks wslc-remote's patch; re-run install.sh{}",
                 unfsd.display(),
                 if cfg.unfsd_from_env { " (or unset WSLC_REMOTE_UNFSD)" } else { "" }
             ));

@@ -1,18 +1,13 @@
 #!/usr/bin/env bash
 # Build wslc-remote_<version>_<arch>.deb into packaging/deb/dist/, for this
-# machine's architecture. Needs dpkg-deb, and cargo with the musl target.
-# Usage: packaging/deb/build.sh [version]     (default: <Cargo.toml version>+git<commit date>.<sha>)
+# machine's architecture. Needs dpkg-deb, cargo with the musl target, and what
+# build-unfsd.sh needs.
+# Usage: packaging/deb/build.sh [version]     (default: the one in Cargo.toml)
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 
-if [[ -n "${1:-}" ]]; then
-  version="$1"
-else
-  # The commit's date, so that every architecture of a release gets the same version.
-  snapshot="$(TZ=UTC git -C "$repo" log -1 --date=format-local:%Y%m%d --format=%cd.%h 2>/dev/null || true)"
-  version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo/Cargo.toml" | head -n1)+git${snapshot:-$(date -u +%Y%m%d).local}"
-fi
+version="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo/Cargo.toml" | head -n1)}"
 
 arch="$(dpkg --print-architecture)"
 case "$arch" in
@@ -30,21 +25,24 @@ install -d "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/doc/wslc-remote"
 install -m 0755 "$repo/target/$target/release/wslc" "$stage/usr/bin/wslc"
 ln -s wslc "$stage/usr/bin/container"
 
-# wslc-build-unfsd applies the same unfs3 patches as install.sh: take the
-# function from there rather than keep a copy that could go stale.
-sed -n '/^patch_unfs3_source() {$/,/^}$/p' "$repo/install.sh" >"$stage/patch"
-[[ "$(tail -n1 "$stage/patch")" == "}" ]] || { echo "no patch_unfs3_source in install.sh" >&2; exit 1; }
-sed -e "/^@PATCH_UNFS3_SOURCE@\$/{r $stage/patch" -e 'd}' "$here/files/wslc-build-unfsd.in" \
-  >"$stage/usr/bin/wslc-build-unfsd"
-chmod 0755 "$stage/usr/bin/wslc-build-unfsd"
-rm "$stage/patch"
+# The patched NFS server, next to wslc, where wslc looks for it first.
+"$here/build-unfsd.sh" "$stage/unfsd" >&2
+install -m 0755 "$stage/unfsd/unfsd" "$stage/usr/bin/wslc-remote-unfsd"
 
 install -m 0644 "$repo/README.md" "$stage/usr/share/doc/wslc-remote/README.md"
-install -m 0644 "$repo/LICENSE" "$stage/usr/share/doc/wslc-remote/copyright"
-printf 'wslc-remote (%s) unstable; urgency=low\n\n  * Snapshot build.\n\n -- wslc-remote maintainers <noreply@example.invalid>  %s\n' \
+{
+  cat "$repo/LICENSE"
+  printf '\n\n/usr/bin/wslc-remote-unfsd is UNFS3 (https://github.com/unfs3/unfs3), with the\npatches in wslc-remote'"'"'s install.sh:\n\n'
+  cat "$stage/unfsd/LICENSE.unfs3"
+  printf '\n\nIt is statically linked with libtirpc (https://sourceforge.net/projects/libtirpc/):\n\n'
+  cat "$stage/unfsd/COPYING.libtirpc"
+  printf '\n\nBoth programs are statically linked with musl (https://musl.libc.org/), under the\nMIT license, Copyright (c) 2005-2020 Rich Felker, et al.\n'
+} >"$stage/usr/share/doc/wslc-remote/copyright"
+chmod 0644 "$stage/usr/share/doc/wslc-remote/copyright"
+rm -r "$stage/unfsd"
+printf 'wslc-remote (%s) unstable; urgency=low\n\n  * See https://github.com/cerebrate/WSLc-remote/releases\n\n -- wslc-remote maintainers <noreply@example.invalid>  %s\n' \
   "$version" "$(date -uR)" | gzip -9n >"$stage/usr/share/doc/wslc-remote/changelog.gz"
 sed -e "s/@VERSION@/$version/" -e "s/@ARCH@/$arch/" "$here/DEBIAN/control.in" >"$stage/DEBIAN/control"
-install -m 0755 "$here/DEBIAN/postinst" "$stage/DEBIAN/postinst"
 
 mkdir -p "$here/dist"
 out="$here/dist/wslc-remote_${version}_${arch}.deb"
