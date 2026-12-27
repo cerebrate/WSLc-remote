@@ -1,9 +1,11 @@
 name: deb package
 
+# Pull requests build and test the packages. Creating a release on GitHub, with a
+# tag v<version in Cargo.toml>, also attaches them to it.
 on:
   pull_request:
-  push:
-    branches: [main]
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -21,43 +23,57 @@ jobs:
       - name: Install tooling
         run: |
           apt-get update -qq
-          apt-get install -y -qq git ca-certificates lintian shellcheck python3 iproute2
+          apt-get install -y -qq git ca-certificates curl gcc libc6-dev lintian shellcheck \
+            musl-tools make flex bison pkg-config bzip2 python3
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --target x86_64-unknown-linux-musl
+          echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
       - uses: actions/checkout@v4
       - name: Build, install and test the package
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           packaging/deb/tests/test.sh
-      - name: Keep the built package
-        if: matrix.image == 'ubuntu:24.04'
-        uses: actions/upload-artifact@v4
+
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            rust: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            rust: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the release tag matches Cargo.toml
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG != v$version in Cargo.toml"; exit 1; }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools flex bison
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.rust }}-unknown-linux-musl
+      - run: packaging/deb/tests/test.sh   # not root: builds it and tests without installing
+      - uses: actions/upload-artifact@v4
         with:
-          name: wslc-remote-deb
+          name: wslc-remote-deb-${{ matrix.arch }}
           path: packaging/deb/dist/*.deb
 
-  release:
-    name: build and publish release
-    # Only for pushes to main (i.e. a merged PR), and only once every test job passed.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: test
+  publish:
+    name: attach to the release
+    if: github.event_name == 'release'
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - name: Build the package
-        id: build
-        run: |
-          base="$(cat packaging/deb/VERSION)"
-          version="${base}+git$(date -u +%Y%m%d).$(git rev-parse --short HEAD)"
-          deb="$(packaging/deb/build.sh "$version")"
-          echo "version=$version" >>"$GITHUB_OUTPUT"
-          echo "deb=$deb" >>"$GITHUB_OUTPUT"
-      - name: Publish the release
-        env:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="v${{ steps.build.outputs.version }}"
-          gh release create "$tag" "${{ steps.build.outputs.deb }}" \
-            --target "$GITHUB_SHA" \
-            --title "wslc-remote ${{ steps.build.outputs.version }}" \
-            --generate-notes --latest
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber wslc-remote_*.deb

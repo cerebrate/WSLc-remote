@@ -1,31 +1,42 @@
 # Debian/Ubuntu package
 
-Builds `wslc-remote_<version>_all.deb`, which installs `/usr/bin/wslc`, the
-`/usr/bin/container` alias and `/usr/bin/wslc-build-unfsd`.
+Builds `wslc-remote_<version>_<arch>.deb` (amd64 or arm64, whichever it runs on), which
+installs `/usr/bin/wslc`, the `/usr/bin/container` alias and `/usr/bin/wslc-remote-unfsd`.
 
 ```sh
 packaging/deb/build.sh            # -> packaging/deb/dist/*.deb
 sudo apt install ./packaging/deb/dist/wslc-remote_*.deb
 ```
 
-`unfsd` (UNFS3) is a *Recommends*: it is pulled in where the distro packages `unfs3`.
-Where it does not (e.g. Ubuntu 24.04), run `sudo wslc-build-unfsd` to build the
-official release, with the WSL IPv4 socket patch, into `/usr/local/sbin`.
-`wslc` finds it in `/usr/local/sbin` or `/usr/sbin` even when not on `PATH`.
+It needs `cargo` with the musl target
+(`rustup target add "$(uname -m)-unknown-linux-musl"`) and
+`sudo apt install gcc musl-tools make flex bison pkg-config curl bzip2`.
+
+`wslc-remote-unfsd` is UNFS3's `unfsd` with wslc-remote's patches, which `build-unfsd.sh` takes
+from `install.sh`. Both binaries are static, so one package runs on any release. The distro's
+`unfs3` package isn't used: a stock `unfsd` truncates existing files that a container opens to
+append. The versions of UNFS3 and libtirpc are pinned in `build-unfsd.sh`; a fix in either needs a
+new release of this package.
 
 ## Testing
 
 ```sh
 packaging/deb/tests/test.sh                       # as non-root: build + static checks only
-docker run --rm -v "$PWD":/src -w /src ubuntu:24.04 \
-  bash -c 'apt-get update -qq && apt-get install -y -qq lintian shellcheck && packaging/deb/tests/test.sh'
+docker run --rm -v "$PWD":/src -w /src rust:bookworm \
+  bash -c 'rustup target add "$(uname -m)-unknown-linux-musl" && apt-get update -qq && apt-get install -y -qq musl-tools flex bison python3 lintian shellcheck && packaging/deb/tests/test.sh'
 ```
 
-As root it also installs the package, runs `wslc`/`container` against a fake
-`wslc.exe`, checks `unfsd` discovery off `PATH`, and removes/purges it.
+`tests/nfs.py` checks over NFS that the server keeps existing files. As root, `test.sh` also
+installs the package, runs `wslc`/`container` against a fake `wslc.exe`, and removes/purges it.
+`cargo test` covers `wslc` itself.
 
 ## Releases
 
-`.github/workflows/deb.yml` runs the tests on every pull request. On a push to `main` (a merged
-PR) it also builds `wslc-remote_<VERSION>+git<date>.<sha>_all.deb` and publishes it as a GitHub
-release. Bump the base version in `packaging/deb/VERSION` for a new release series.
+1. Set the version in `Cargo.toml` (and run `cargo check` to update `Cargo.lock`), and merge it.
+2. Create a release on GitHub with a new tag `v<version>`, e.g. `v0.3.1`.
+
+Publishing the release makes `.github/workflows/deb.yml` build and test
+`wslc-remote_<version>_<arch>.deb` for amd64 and arm64, and attach them to it.
+`.github/workflows/release.yml` attaches the plain binaries, as the tag is new. Pull requests build and
+test the packages without publishing them. Only pushing a tag makes a release without `.deb`s:
+GitHub doesn't start workflows for releases that a workflow creates.
